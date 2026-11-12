@@ -91,7 +91,8 @@ class TestQuickPayWithoutMpesa(unittest.TestCase):
         rows = [{"business_shortcode": "898102"}]
         with _with_mpesa(), patch("frappe.get_all", return_value=rows) as get_all:
             self.assertEqual(_mpesa_shortcode_for_company("Some Co"), "898102")
-        get_all.assert_called_once()
+        # Then each setup's gateway account is looked up too.
+        self.assertEqual(get_all.call_args_list[0].args[0], "Mpesa Settings")
 
 
 class TestShippedPrintFormat(unittest.TestCase):

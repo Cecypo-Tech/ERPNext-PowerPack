@@ -44,6 +44,7 @@ frappe.ui.form.on('Sales Order', {
                     args: { company: frm.doc.company },
                     callback(r) {
                         if (r.message && r.message.available) {
+                            frm.__mpesa_setups = r.message.setups || [];
                             frm.add_custom_button(__('Quick Pay - Mpesa'), () => {
                                 show_mpesa_pay_dialog(frm);
                             }, __('Actions'));
@@ -63,10 +64,27 @@ function show_mpesa_pay_dialog(frm) {
         return;
     }
     
+    // One per paybill/till. The choice decides whose open payments are listed and which
+    // paybill a payment request is sent through; hidden when there is only one.
+    const setups = frm.__mpesa_setups || [];
+    const default_setup = (setups.find(s => s.is_default) || setups[0] || {}).name;
+
     const dialog = new frappe.ui.Dialog({
         title: __('Quick Pay - Mpesa'),
         size: 'large',
         fields: [
+            {
+                fieldtype: 'Select',
+                fieldname: 'mpesa_settings',
+                label: __('Paybill / Till'),
+                options: setups.map(s => ({ label: s.label + (s.sandbox ? ' - ' + __('Sandbox') : ''), value: s.name })),
+                default: default_setup,
+                hidden: setups.length <= 1,
+                change() {
+                    if (!dialog || dialog.setup_name === dialog.get_value('mpesa_settings')) return;
+                    reload_mpesa_payments(dialog);
+                },
+            },
             { fieldtype: 'HTML', fieldname: 'payment_summary', options: get_mpesa_summary_html(frm, outstanding) },
             { fieldtype: 'Section Break', label: __('Select Mpesa Payments') },
             { fieldtype: 'HTML', fieldname: 'mpesa_list' },
@@ -104,14 +122,21 @@ function show_mpesa_pay_dialog(frm) {
     dialog.$wrapper.find('.modal-dialog').css('max-width', '800px');
     dialog.show();
     
-    // Load initial count
+    reload_mpesa_payments(dialog);
+}
+
+// The open payments of the chosen paybill/till; a selection from another one is dropped.
+function reload_mpesa_payments(dialog) {
+    dialog.setup_name = dialog.get_value('mpesa_settings');
+    dialog.selected_mpesa = [];
+    dialog.search_term = '';
     dialog.fields_dict.mpesa_list.$wrapper.html(
         `<div class="text-center text-muted p-4"><i class="fa fa-spinner fa-spin"></i> ${__('Loading...')}</div>`
     );
-    
+
     frappe.call({
         method: 'cecypo_powerpack.quick_pay.api.list_pending_mpesa_payments',
-        args: { company: frm.doc.company, search: '' },
+        args: { company: dialog.company, search: '', mpesa_settings: dialog.setup_name },
         callback(r) {
             dialog.mpesa_data = r.message || {count: 0, payments: []};
             // Cache the total pending count so search calls don't recompute it.
@@ -361,7 +386,7 @@ function load_mpesa_payments(dialog, search) {
     
     frappe.call({
         method: 'cecypo_powerpack.quick_pay.api.list_pending_mpesa_payments',
-        args: { company: dialog.company, search: search || '', with_count: 0 },
+        args: { company: dialog.company, search: search || '', with_count: 0, mpesa_settings: dialog.setup_name },
         callback(r) {
             const payments = (r.message && r.message.payments) || [];
             // Reuse the cached total pending count; the search response skips it.
@@ -461,6 +486,7 @@ function process_mpesa_payments(frm, dialog, outstanding) {
             create_invoice: dialog.create_invoice ? 1 : 0,
             submit_invoice: dialog.submit_invoice ? 1 : 0,
             idempotency_token: dialog.idempotency_token,
+            mpesa_settings: dialog.setup_name,
         },
         freeze: true,
         freeze_message: __('Processing Mpesa Payments...'),
@@ -574,6 +600,7 @@ function show_request_payment_dialog(frm, parent_dialog) {
                             customer: frm.doc.customer,
                             phone_number: values.phone_number,
                             amount: outstanding,
+                            mpesa_settings: parent_dialog.setup_name,
                         },
                         freeze: true,
                         freeze_message: __('Sending Payment Request...'),

@@ -309,35 +309,94 @@ def _phone_mop_for_company(company: str) -> str | None:
 	return None
 
 
-def _mpesa_shortcode_for_company(company: str) -> str | None:
-	# Every Quick Pay M-Pesa path resolves a shortcode before it touches the
-	# register, so a site without the app stops here: the availability check
-	# reports unavailable, the pending list comes back empty, and the reconcile
-	# call throws "No Mpesa Settings" rather than querying a missing table.
+def _mpesa_setups(company: str) -> list[dict]:
+	"""The company's M-Pesa setups (one per paybill/till), each with the gateway account
+	the M-Pesa app made for it. That app names the gateway "Mpesa-<payment_gateway_name>";
+	looking it up by the settings name never matched, so Quick Pay fell back to the first
+	M-Pesa gateway on the site, whichever paybill that was."""
+	# Every Quick Pay M-Pesa path resolves a setup before it touches the register, so a
+	# site without the app stops here: the availability check reports unavailable, the
+	# pending list comes back empty, and the reconcile call throws "No Mpesa Settings"
+	# rather than querying a missing table.
 	if not mpesa_app_installed():
-		return None
+		return []
 
-	settings = frappe.get_all(
+	setups = []
+	for row in frappe.get_all(
 		"Mpesa Settings",
 		filters={"company": company},
-		fields=["business_shortcode"],
-		limit=1,
-	)
-	if settings and settings[0].get("business_shortcode"):
-		return str(settings[0]["business_shortcode"])
-	return None
+		fields=["name", "payment_gateway_name", "business_shortcode", "sandbox"],
+		order_by="name",
+	):
+		row = frappe._dict(row)
+		if not row.business_shortcode:
+			continue
+		gateway = f"Mpesa-{row.payment_gateway_name or row.name}"
+		account = frappe.db.get_value(
+			"Payment Gateway Account",
+			{"payment_gateway": gateway},
+			["name", "payment_account", "is_default"],
+			as_dict=True,
+		)
+		shortcode = str(row.business_shortcode)
+		setups.append(
+			{
+				"name": row.name,
+				"shortcode": shortcode,
+				"label": f"{shortcode} ({row.name})" if row.name != shortcode else shortcode,
+				"sandbox": row.sandbox,
+				"gateway": gateway,
+				"gateway_account": account.name if account else None,
+				"payment_account": account.payment_account if account else None,
+				"is_default": account.is_default if account else 0,
+			}
+		)
+	return setups
+
+
+def _mpesa_setup(company: str, mpesa_settings: str | None = None) -> dict | None:
+	"""The setup to use: the one chosen, or the only one. Several and none chosen is
+	refused rather than guessed - a guess sends the customer's money to another till."""
+	setups = _mpesa_setups(company)
+	if mpesa_settings:
+		for setup in setups:
+			if setup["name"] == mpesa_settings:
+				return setup
+		frappe.throw(_("{0} is not an M-Pesa paybill or till of {1}").format(mpesa_settings, company))
+	if len(setups) > 1:
+		frappe.throw(_("{0} has several M-Pesa paybills/tills. Choose which one.").format(company))
+	return setups[0] if setups else None
+
+
+def _mpesa_shortcode_for_company(company: str, mpesa_settings: str | None = None) -> str | None:
+	setup = _mpesa_setup(company, mpesa_settings)
+	return setup["shortcode"] if setup else None
+
+
+def _setup_mop(setup: dict, company: str) -> str | None:
+	"""The setup's own Mode of Payment ("Mpesa-<name>", made with its gateway), else the
+	company's Phone mode."""
+	if frappe.db.exists("Mode of Payment Account", {"parent": setup["gateway"], "company": company}):
+		return setup["gateway"]
+	return _phone_mop_for_company(company)
 
 
 @frappe.whitelist()
 def check_mpesa_available(company: str) -> dict:
 	validators.assert_quick_pay_enabled("mpesa")
-	return {"available": bool(_phone_mop_for_company(company) and _mpesa_shortcode_for_company(company))}
+	setups = _mpesa_setups(company)
+	return {
+		"available": bool(setups and _phone_mop_for_company(company)),
+		"setups": [{k: s[k] for k in ("name", "label", "sandbox", "is_default")} for s in setups],
+	}
 
 
 @frappe.whitelist()
-def list_pending_mpesa_payments(company: str, search: str = "", with_count: int = 1) -> dict:
+def list_pending_mpesa_payments(
+	company: str, search: str = "", with_count: int = 1, mpesa_settings: str | None = None
+) -> dict:
 	validators.assert_quick_pay_enabled("mpesa")
-	shortcode = _mpesa_shortcode_for_company(company)
+	shortcode = _mpesa_shortcode_for_company(company, mpesa_settings)
 	if not shortcode:
 		return {"count": 0, "payments": []}
 
@@ -387,6 +446,7 @@ def process_mpesa_quick_pay(
 	create_invoice: int = 0,
 	submit_invoice: int = 0,
 	idempotency_token: str = "",
+	mpesa_settings: str | None = None,
 ) -> dict:
 	validators.assert_quick_pay_enabled("mpesa")
 	create_invoice = int(create_invoice or 0)
@@ -404,12 +464,13 @@ def process_mpesa_quick_pay(
 	if so.status in ("Closed", "Cancelled"):
 		frappe.throw(_("Cannot process payment for a {0} Sales Order").format(so.status))
 
-	phone_mop = _phone_mop_for_company(so.company)
+	setup = _mpesa_setup(so.company, mpesa_settings)
+	if not setup:
+		frappe.throw(_("No Mpesa Settings for {0}").format(so.company))
+	shortcode = setup["shortcode"]
+	phone_mop = _setup_mop(setup, so.company)
 	if not phone_mop:
 		frappe.throw(_("No Phone-type Mode of Payment configured for {0}").format(so.company))
-	shortcode = _mpesa_shortcode_for_company(so.company)
-	if not shortcode:
-		frappe.throw(_("No Mpesa Settings for {0}").format(so.company))
 
 	precision = so.precision("grand_total")
 	remaining = validators.compute_outstanding(validators.effective_total(so), so.advance_paid, precision)
@@ -510,6 +571,7 @@ def create_mpesa_payment_request(
 	customer: str,
 	phone_number: str,
 	amount: float,
+	mpesa_settings: str | None = None,
 ) -> dict:
 	validators.assert_quick_pay_enabled("mpesa")
 	if not (sales_order and phone_number and float(amount) > 0):
@@ -527,37 +589,11 @@ def create_mpesa_payment_request(
 	if safe_amount <= 0:
 		frappe.throw(_("No outstanding amount on this Sales Order"))
 
-	settings = (
-		frappe.get_all(
-			"Mpesa Settings",
-			filters={"company": so.company},
-			fields=["name", "payment_gateway_name"],
-			limit=1,
-		)
-		if mpesa_app_installed()
-		else []
-	)
-	if not settings:
+	setup = _mpesa_setup(so.company, mpesa_settings)
+	if not setup:
 		frappe.throw(_("No Mpesa Settings for {0}").format(so.company))
-	gateway_name = settings[0].get("payment_gateway_name") or settings[0].get("name")
-
-	gateway_account = frappe.db.get_value(
-		"Payment Gateway Account",
-		{"payment_gateway": gateway_name},
-		["name", "payment_account", "payment_gateway"],
-		as_dict=True,
-	)
-	if not gateway_account:
-		rows = frappe.get_all(
-			"Payment Gateway Account",
-			filters={"payment_gateway": ["like", "%Mpesa%"]},
-			fields=["name", "payment_gateway", "payment_account"],
-			limit=1,
-		)
-		if rows:
-			gateway_account = rows[0]
-	if not gateway_account:
-		frappe.throw(_("No Payment Gateway Account found for Mpesa"))
+	if not setup["gateway_account"]:
+		frappe.throw(_("No Payment Gateway Account for M-Pesa {0}").format(setup["label"]))
 
 	pr = frappe.new_doc("Payment Request")
 	pr.payment_request_type = "Inward"
@@ -571,11 +607,11 @@ def create_mpesa_payment_request(
 	pr.grand_total = safe_amount
 	pr.currency = so.currency
 	pr.outstanding_amount = safe_amount
-	pr.payment_gateway_account = gateway_account.get("name")
-	pr.payment_gateway = gateway_account.get("payment_gateway") or gateway_name
-	pr.payment_account = gateway_account.get("payment_account")
+	pr.payment_gateway_account = setup["gateway_account"]
+	pr.payment_gateway = setup["gateway"]
+	pr.payment_account = setup["payment_account"]
 	pr.payment_channel = "Phone"
-	pr.mode_of_payment = _phone_mop_for_company(so.company)
+	pr.mode_of_payment = _setup_mop(setup, so.company)
 	pr.subject = f"Payment for {sales_order}"
 	pr.message = f"Payment for {sales_order}"
 	pr.mute_email = 1

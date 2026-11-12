@@ -336,3 +336,79 @@ class TestListPendingMpesaPayments(UnitTestCase):
 	def test_search_matches_transid(self):
 		tid = frappe.db.get_value("Mpesa C2B Payment Register", self.rows[1], "transid")
 		self.assertIn(self.rows[1], {p["name"] for p in self._call(search=tid)["payments"]})
+
+
+def _setup(name, shortcode, gateway_account=None, is_default=0):
+	return {
+		"name": name,
+		"shortcode": shortcode,
+		"label": shortcode,
+		"gateway": f"Mpesa-{name}",
+		"gateway_account": gateway_account,
+		"payment_account": f"Mpesa-{name} - TC" if gateway_account else None,
+		"is_default": is_default,
+	}
+
+
+class TestMpesaSetupChoice(UnitTestCase):
+	"""A company with several M-Pesa setups (paybills/tills).
+
+	Quick Pay took the first Mpesa Settings, then looked its gateway up by the settings
+	name, never by the "Mpesa-<name>" the M-Pesa app gives it, so it fell back to the
+	first M-Pesa gateway on the site: dev sent the prompt through a paybill whose
+	credentials were broken and the customer's phone never rang.
+	"""
+
+	def test_the_gateway_is_found_under_the_name_the_mpesa_app_gives_it(self):
+		from cecypo_powerpack.quick_pay import api
+
+		settings = [
+			frappe._dict(name="Sandbox-174379", payment_gateway_name="Sandbox-174379", business_shortcode="174379", sandbox=1),
+			frappe._dict(name="168596", payment_gateway_name="168596", business_shortcode="168596", sandbox=0),
+		]
+		accounts = {
+			"Mpesa-Sandbox-174379": frappe._dict(name="Mpesa-Sandbox-174379 - KES - DC", payment_account="SB - DC", is_default=0),
+			"Mpesa-168596": frappe._dict(name="Mpesa-168596 - KES - DC", payment_account="168 - DC", is_default=1),
+		}
+		with patch.object(api, "mpesa_app_installed", return_value=True), patch(
+			"frappe.get_all", return_value=settings
+		), patch("frappe.db.get_value", side_effect=lambda dt, f, *a, **k: accounts.get(f["payment_gateway"])):
+			setups = {s["name"]: s for s in api._mpesa_setups("Dev Co")}
+
+		self.assertEqual(setups["Sandbox-174379"]["gateway_account"], "Mpesa-Sandbox-174379 - KES - DC")
+		self.assertEqual(setups["Sandbox-174379"]["shortcode"], "174379")
+		self.assertEqual(setups["168596"]["is_default"], 1)
+
+	def _resolve(self, setups, choice=None):
+		from cecypo_powerpack.quick_pay import api
+
+		with patch.object(api, "_mpesa_setups", return_value=setups):
+			return api._mpesa_setup("Co", choice)
+
+	def test_a_single_setup_needs_no_choice(self):
+		self.assertEqual(self._resolve([_setup("A", "111")])["name"], "A")
+
+	def test_several_setups_without_a_choice_are_refused_rather_than_guessed(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._resolve([_setup("A", "111"), _setup("B", "222")])
+
+	def test_the_chosen_setup_is_used(self):
+		self.assertEqual(self._resolve([_setup("A", "111"), _setup("B", "222")], "B")["shortcode"], "222")
+
+	def test_a_setup_of_another_company_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._resolve([_setup("A", "111")], "Z")
+
+	def test_the_open_payments_listed_are_the_chosen_setups_only(self):
+		from cecypo_powerpack.quick_pay import api
+
+		frappe.db.set_single_value("PowerPack Settings", "enable_quick_pay_mpesa", 1)
+		shortcode = "TST" + uuid.uuid4().hex[:8]
+		row = frappe.get_doc(
+			{"doctype": "Mpesa C2B Payment Register", "businessshortcode": shortcode, "transamount": 10, "transid": "QPS" + uuid.uuid4().hex[:8]}
+		).insert(ignore_permissions=True)
+		setups = [_setup("A", shortcode), _setup("B", "OTHER" + shortcode)]
+		with patch.object(api, "_mpesa_setups", return_value=setups):
+			self.assertEqual(api.list_pending_mpesa_payments("Co", "", 1, "A")["count"], 1)
+			self.assertEqual(api.list_pending_mpesa_payments("Co", "", 1, "B")["count"], 0)
+		frappe.db.delete("Mpesa C2B Payment Register", {"name": row.name})
