@@ -236,7 +236,17 @@ def sync_price_approval_workflows(settings):
 				)
 				workflow.set("states", [])
 				for state, doc_status, allow_edit in workflow_states(role):
-					workflow.append("states", {"state": state, "doc_status": doc_status, "allow_edit": allow_edit})
+					workflow.append(
+						"states",
+						{
+							"state": state,
+							"doc_status": doc_status,
+							"allow_edit": allow_edit,
+							# Once submitted, the list shows the document's own status
+							# (Overdue, To Deliver, Paid...), not a frozen "Submitted".
+							"avoid_status_override": int(doc_status != "0"),
+						},
+					)
 				workflow.set("transitions", [])
 				for state, action, next_state, allowed, condition, allow_self_approval in workflow_transitions(role):
 					workflow.append(

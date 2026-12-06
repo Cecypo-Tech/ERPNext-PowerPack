@@ -222,6 +222,18 @@ class TestWorkflowSync(SettingsSnapshot, FrappeTestCase):
 		)
 		self.assertFalse(frappe.db.exists("Workflow", pa.workflow_name_for("Quotation")))
 
+	def test_submitted_and_cancelled_show_the_documents_own_status(self):
+		"""Overdue, To Deliver, Paid... come from the status field; the workflow state
+		would pin every submitted document at "Submitted" in the list."""
+		from cecypo_powerpack import price_approval as pa
+
+		self._configure(msp_approval_sales_invoice=1)
+		wf = frappe.get_doc("Workflow", pa.workflow_name_for("Sales Invoice"))
+		self.assertEqual(
+			{s.state for s in wf.states if s.avoid_status_override},
+			{pa.STATE_SUBMITTED, pa.STATE_CANCELLED},
+		)
+
 	def test_unticking_deactivates_but_keeps_the_workflow(self):
 		from cecypo_powerpack import price_approval as pa
 
