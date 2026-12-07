@@ -592,8 +592,8 @@ function show_request_payment_dialog(frm, parent_dialog) {
                         frappe.msgprint(__('Please enter a phone number'));
                         return;
                     }
-                    
-                    frappe.call({
+
+                    const send = () => frappe.call({
                         method: 'cecypo_powerpack.quick_pay.api.create_mpesa_payment_request',
                         args: {
                             sales_order: frm.doc.name,
@@ -628,6 +628,21 @@ function show_request_payment_dialog(frm, parent_dialog) {
                                 message: r.message || __('Failed to create payment request'),
                                 indicator: 'red'
                             });
+                        }
+                    });
+
+                    // A request already paid on this order: make the cashier confirm a second one.
+                    frappe.call({
+                        method: 'cecypo_powerpack.quick_pay.api.get_paid_mpesa_requests',
+                        args: { sales_order: frm.doc.name },
+                        callback(r) {
+                            const paid = r.message || [];
+                            if (!paid.length) return send();
+                            const list = paid.map(p => `${p.name} (${format_currency(p.grand_total, p.currency)}, ${frappe.datetime.str_to_user(p.modified)})`).join('<br>');
+                            frappe.confirm(
+                                __('This order already has a paid M-Pesa request:') + `<br>${list}<br>` + __('Send another request anyway?'),
+                                send
+                            );
                         }
                     });
                 }

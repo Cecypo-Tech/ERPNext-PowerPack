@@ -566,6 +566,74 @@ def get_customer_phone(customer: str) -> str:
 
 
 @frappe.whitelist()
+def get_paid_mpesa_requests(sales_order: str) -> list[dict]:
+	"""The order's M-Pesa requests already paid, so the cashier is warned before asking again."""
+	validators.assert_quick_pay_enabled("mpesa")
+	frappe.has_permission("Sales Order", "read", sales_order, throw=True)
+	return frappe.get_all(
+		"Payment Request",
+		filters={
+			"reference_doctype": "Sales Order",
+			"reference_name": sales_order,
+			"docstatus": 1,
+			"status": "Paid",
+			"payment_channel": "Phone",
+		},
+		fields=["name", "grand_total", "currency", "modified"],
+		order_by="modified desc",
+	)
+
+
+def _clear_dead_mpesa_requests(sales_order: str) -> None:
+	"""Cancel the order's earlier M-Pesa requests whose prompts all failed.
+
+	ERPNext counts the outstanding of every submitted Payment Request against the order,
+	so a request whose prompt timed out or was refused blocks the retry. One with a paid
+	prompt, or one still waiting on the customer's phone, is left alone and the retry is
+	refused instead. A prompt still In Progress is put to Safaricom once first, since its
+	callback may simply never have arrived.
+	"""
+	from frappe_mpsa_payments.frappe_mpsa_payments.api.m_pesa_api import check_transaction_status
+
+	open_requests = frappe.get_all(
+		"Payment Request",
+		filters={
+			"reference_doctype": "Sales Order",
+			"reference_name": sales_order,
+			"docstatus": 1,
+			"outstanding_amount": (">", 0),
+			"payment_channel": "Phone",
+		},
+		pluck="name",
+	)
+	for name in open_requests:
+		pushes = frappe.get_all(
+			"Mpesa Express Request",
+			filters={"reference_doctype": "Payment Request", "reference_name": name, "docstatus": ("!=", 2)},
+			fields=["name", "status", "transaction_id"],
+		)
+		for push in pushes:
+			if push.status == "In Progress":
+				check_transaction_status(push.name)
+				push.status = frappe.db.get_value("Mpesa Express Request", push.name, "status")
+
+		paid = [p for p in pushes if p.status == "Completed"]
+		if paid:
+			frappe.throw(
+				_("{0} may already be paid ({1}). Reload the order and check its payments before requesting again.").format(
+					name, paid[0].transaction_id or paid[0].name
+				)
+			)
+		if any(p.status == "In Progress" for p in pushes):
+			frappe.throw(_("The customer has not answered {0} yet. Try again in a minute.").format(name))
+
+		pr = frappe.get_doc("Payment Request", name)
+		pr.flags.ignore_permissions = True
+		pr.cancel()
+		pr.add_comment("Comment", _("Cancelled by Quick Pay: its M-Pesa prompt failed and a new request was sent."))
+
+
+@frappe.whitelist()
 def create_mpesa_payment_request(
 	sales_order: str,
 	customer: str,
@@ -594,6 +662,8 @@ def create_mpesa_payment_request(
 		frappe.throw(_("No Mpesa Settings for {0}").format(so.company))
 	if not setup["gateway_account"]:
 		frappe.throw(_("No Payment Gateway Account for M-Pesa {0}").format(setup["label"]))
+
+	_clear_dead_mpesa_requests(sales_order)
 
 	pr = frappe.new_doc("Payment Request")
 	pr.payment_request_type = "Inward"
