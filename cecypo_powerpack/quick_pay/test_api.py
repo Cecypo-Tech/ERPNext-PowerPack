@@ -412,3 +412,77 @@ class TestMpesaSetupChoice(UnitTestCase):
 			self.assertEqual(api.list_pending_mpesa_payments("Co", "", 1, "A")["count"], 1)
 			self.assertEqual(api.list_pending_mpesa_payments("Co", "", 1, "B")["count"], 0)
 		frappe.db.delete("Mpesa C2B Payment Register", {"name": row.name})
+
+
+class TestClearDeadMpesaRequests(UnitTestCase):
+	"""A second M-Pesa request on a Sales Order.
+
+	ERPNext sums the outstanding of every submitted Payment Request on the order, so a
+	request whose prompt timed out or was refused blocked the retry with "Total Payment
+	Request amount cannot be greater than Sales Order amount". The dead one is cancelled;
+	one that may have been paid, or is still on the customer's phone, is left and refused.
+	"""
+
+	QUERY = "frappe_mpsa_payments.frappe_mpsa_payments.api.m_pesa_api.check_transaction_status"
+
+	def _run(self, pushes, after_query=None):
+		"""pushes: statuses of the prompts sent for one open request PR-1.
+		after_query: the status Safaricom's answer leaves an In Progress prompt in."""
+		from cecypo_powerpack.quick_pay import api
+
+		rows = [frappe._dict(name=f"PUSH-{i}", status=s, transaction_id="") for i, s in enumerate(pushes)]
+		status = {r.name: r.status for r in rows}
+
+		def get_all(doctype, **kwargs):
+			if doctype == "Payment Request":
+				self.assertEqual(kwargs["filters"]["payment_channel"], "Phone")
+				return ["PR-1"]
+			return [frappe._dict(r, status=status[r.name]) for r in rows]
+
+		def query(name):
+			status[name] = after_query
+
+		pr = MagicMock()
+		with patch("frappe.get_all", side_effect=get_all), patch(self.QUERY, side_effect=query) as q, patch(
+			"frappe.db.get_value", side_effect=lambda dt, name, field: status[name]
+		), patch("frappe.get_doc", return_value=pr):
+			try:
+				api._clear_dead_mpesa_requests("SO-1")
+			finally:
+				self.queried = q.call_count
+		return pr
+
+	def test_a_request_whose_prompts_all_failed_is_cancelled(self):
+		pr = self._run(["Failed", "Failed"])
+		pr.cancel.assert_called_once()
+		self.assertEqual(self.queried, 0)
+
+	def test_a_request_with_no_prompt_is_cancelled(self):
+		self._run([]).cancel.assert_called_once()
+
+	def test_a_paid_prompt_refuses_and_cancels_nothing(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "may already be paid"):
+			self._run(["Failed", "Completed"])
+
+	def test_a_prompt_still_waiting_refuses_after_asking_safaricom(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "not answered"):
+			self._run(["In Progress"], after_query="In Progress")
+		self.assertEqual(self.queried, 1)
+
+	def test_a_prompt_safaricom_reports_paid_refuses(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "may already be paid"):
+			self._run(["In Progress"], after_query="Completed")
+
+	def test_a_prompt_safaricom_reports_failed_is_cancelled(self):
+		self._run(["In Progress"], after_query="Failed").cancel.assert_called_once()
+
+	def test_paid_requests_are_listed_for_the_warning(self):
+		from cecypo_powerpack.quick_pay import api
+
+		paid = [frappe._dict(name="PR-9", grand_total=100, currency="KES")]
+		with patch.object(api.validators, "assert_quick_pay_enabled"), patch(
+			"frappe.has_permission", return_value=True
+		) as perm, patch("frappe.get_all", return_value=paid) as get_all:
+			self.assertEqual(api.get_paid_mpesa_requests("SO-1"), paid)
+		perm.assert_called_once_with("Sales Order", "read", "SO-1", throw=True)
+		self.assertEqual(get_all.call_args.kwargs["filters"]["status"], "Paid")
